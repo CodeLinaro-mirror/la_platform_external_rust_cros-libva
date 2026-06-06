@@ -6,9 +6,32 @@ package {
     default_applicable_licenses: ["external_rust_cros-libva_license"],
 }
 
+soong_config_module_type_import {
+    from: "external/rust/cros-libva/Android.bp",
+    module_types: ["rust_defaults_cros_libva_protected_content"],
+}
+
+rust_defaults_cros_libva_protected_content {
+    name: "cros_libva_protected_content_rust_bindgen_defaults",
+    soong_config_variables: {
+        protected_content: {
+            intel: {
+                header_libs: [
+                    "//vendor/intel/desktop/widevine/oemcrypto:libva_protected_content_headers",
+                ],
+                cflags: ["-DINTEL_PROTECTED_CONTENT_HEADERS"],
+            },
+        },
+    },
+}
+
 rust_binary_host {
     name: "cros_libva_bindgen_build",
-    srcs: ["build.rs"],
+    srcs: [
+        "build.rs",
+        "//external/rust/cros-libva/lib:cros_libva_bindgen_build_lib_src",
+    ],
+    use_expansive_default_srcs: false,
     rustlibs: [
         "libbindgen",
         "libbindgen_cmd",
@@ -33,6 +56,7 @@ rust_bindgen {
     source_stem: "bindings",
     cflags: ["-I external/rust/cros-libva/lib"],
     visibility: ["//external/rust/cros-libva/lib"],
+    defaults: ["cros_libva_protected_content_rust_bindgen_defaults"],
 
     vendor: true,
     enabled: false,

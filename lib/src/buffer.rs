@@ -294,13 +294,32 @@ impl Buffer {
                     std::mem::size_of_val(wrapper.inner_mut()),
                 ),
             },
+            BufferType::EncPackedHeaderParameter(ref mut wrapper) => (
+                wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of_val(wrapper.inner_mut()),
+            ),
+            BufferType::EncPackedHeaderData(ref data) => {
+                (data.as_ptr() as *mut std::ffi::c_void, data.len())
+            }
+            BufferType::EncryptionParameters(ref mut c_param) => (
+                c_param as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of_val(c_param),
+            ),
+            BufferType::ProtectedSliceDataBuffer(ref mut data) => {
+                (data.as_mut_ptr() as *mut std::ffi::c_void, data.len())
+            }
+            #[cfg(feature = "intel-protected-content-headers")]
+            BufferType::CencStatusParameterBuffer(ref mut c_param) => (
+                c_param as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of_val(c_param),
+            ),
         };
 
         // Safe because `self` represents a valid `VAContext`. `ptr` and `size` are also ensured to
         // be correct, as `ptr` is just a cast to `*c_void` from a Rust struct, and `size` is
         // computed from `std::mem::size_of_val`.
-        va_check(unsafe {
-            bindings::vaCreateBuffer(
+        unsafe {
+            va_check!(bindings::vaCreateBuffer(
                 context.display().handle(),
                 context.id(),
                 type_.inner(),
@@ -308,13 +327,48 @@ impl Buffer {
                 nb_elements as u32,
                 ptr,
                 &mut buffer_id,
-            )
-        })?;
+            ))?;
+        }
 
-        Ok(Self {
-            context,
-            id: buffer_id,
-        })
+        Ok(Self { context, id: buffer_id })
+    }
+
+    /// Creates a new buffer from a `BorrowedBufferType`.
+    pub(crate) fn new_borrowed(
+        context: Rc<Context>,
+        type_: BorrowedBufferType,
+    ) -> Result<Self, VaError> {
+        let mut buffer_id = 0;
+
+        let nb_elements = 1;
+
+        let (ptr, size) = match type_ {
+            BorrowedBufferType::SliceData(data) => {
+                (data.as_ptr() as *mut std::ffi::c_void, data.len())
+            }
+            BorrowedBufferType::EncPackedHeaderData(data) => {
+                (data.as_ptr() as *mut std::ffi::c_void, data.len())
+            }
+            BorrowedBufferType::ProtectedSliceDataBuffer(data) => {
+                (data.as_ptr() as *mut std::ffi::c_void, data.len())
+            }
+        };
+
+        // Safe because `self` represents a valid `VAContext`. `ptr` and `size` are also ensured to
+        // be correct.
+        unsafe {
+            va_check!(bindings::vaCreateBuffer(
+                context.display().handle(),
+                context.id(),
+                type_.inner(),
+                size as u32,
+                nb_elements as u32,
+                ptr,
+                &mut buffer_id,
+            ))?;
+        }
+
+        Ok(Self { context, id: buffer_id })
     }
 
     /// Convenience function to return a `VABufferID` vector from a slice of `Buffer`s in order to
@@ -328,9 +382,12 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         // Safe because `self` represents a valid buffer, created with
         // vaCreateBuffers.
-        let status = va_check(unsafe {
-            bindings::vaDestroyBuffer(self.context.display().handle(), self.id)
-        });
+        let status = unsafe {
+            va_check!(bindings::vaDestroyBuffer(
+                self.context.display().handle(),
+                self.id,
+            ))
+        };
 
         if status.is_err() {
             error!("vaDestroyBuffer failed: {}", status.unwrap_err());
@@ -368,6 +425,18 @@ pub enum BufferType {
     ProcPipelineParameter(proc_pipeline::ProcPipelineParameterBuffer),
     /// Abstraction over `VAQMatrixBufferType`.
     QMatrix(QMatrix),
+    /// Abstraction over `VAEncPackedHeaderParameterBufferType`.
+    EncPackedHeaderParameter(EncPackedHeaderParameter),
+    /// Abstraction over `VAEncPackedHeaderDataBufferType`.
+    EncPackedHeaderData(Vec<u8>),
+    /// Abstraction over `VAEncryptionParameters`
+    EncryptionParameters(bindings::VAEncryptionParameters),
+    /// Abstraction over `VAProtectedSliceDataBufferType`.
+    ProtectedSliceDataBuffer(Vec<u8>),
+    /// Abstraction over `VACencStatusParameters`.
+    /// The structure is defined in the intel downstream header.
+    #[cfg(feature = "intel-protected-content-headers")]
+    CencStatusParameterBuffer(bindings::VACencStatusParameters),
 }
 
 impl BufferType {
@@ -401,8 +470,56 @@ impl BufferType {
 
             BufferType::EncMiscParameter(_) => bindings::VABufferType::VAEncMiscParameterBufferType,
 
-            BufferType::ProcPipelineParameter(_) => bindings::VABufferType::VAProcPipelineParameterBufferType,
+            BufferType::ProcPipelineParameter(_) => {
+                bindings::VABufferType::VAProcPipelineParameterBufferType
+            }
+
             BufferType::QMatrix(_) => bindings::VABufferType::VAQMatrixBufferType,
+
+            BufferType::EncPackedHeaderParameter(_) => {
+                bindings::VABufferType::VAEncPackedHeaderParameterBufferType
+            }
+
+            BufferType::EncPackedHeaderData(_) => {
+                bindings::VABufferType::VAEncPackedHeaderDataBufferType
+            }
+
+            BufferType::EncryptionParameters(_) => {
+                bindings::VABufferType::VAEncryptionParameterBufferType
+            }
+            BufferType::ProtectedSliceDataBuffer(_) => {
+                bindings::VABufferType::VAProtectedSliceDataBufferType
+            }
+            #[cfg(feature = "intel-protected-content-headers")]
+            BufferType::CencStatusParameterBuffer(_) => {
+                bindings::VACencStatusParameterBufferType as bindings::VABufferType::Type
+            }
+        }
+    }
+}
+
+/// A version of `BufferType` that requires a lifetime parameter, but avoids
+/// copying data.
+pub enum BorrowedBufferType<'a> {
+    /// Abstraction over `VASliceDataBufferType` that uses borrowed data.
+    SliceData(&'a [u8]),
+    /// Abstraction over `VAEncPackedHeaderDataBufferType` that uses borrowed data.
+    EncPackedHeaderData(&'a [u8]),
+    /// Abstraction over `VAProtectedSliceDataBufferType` that uses borrowed data.
+    ProtectedSliceDataBuffer(&'a [u8]),
+}
+
+impl<'a> BorrowedBufferType<'a> {
+    /// Returns the inner FFI buffer type.
+    pub(crate) fn inner(&self) -> bindings::VABufferType::Type {
+        match self {
+            BorrowedBufferType::SliceData(_) => bindings::VABufferType::VASliceDataBufferType,
+            BorrowedBufferType::EncPackedHeaderData(_) => {
+                bindings::VABufferType::VAEncPackedHeaderDataBufferType
+            }
+            BorrowedBufferType::ProtectedSliceDataBuffer(_) => {
+                bindings::VABufferType::VAProtectedSliceDataBufferType
+            }
         }
     }
 }
@@ -524,19 +641,27 @@ pub enum EncMacroblockParameterBuffer {
 }
 
 /// Wrapper type representing a buffer created with `vaCreateBuffer` with VAEncCodedBufferType.
-pub struct EncCodedBuffer(Buffer);
+pub struct EncCodedBuffer {
+    buffer: Buffer,
+    size: usize,
+}
 
 impl EncCodedBuffer {
     pub(crate) fn new(context: Rc<Context>, size: usize) -> Result<Self, VaError> {
-        Ok(Self(Buffer::new(
-            context,
-            BufferType::EncCodedBuffer(size),
-        )?))
+        Ok(Self {
+            buffer: Buffer::new(context, BufferType::EncCodedBuffer(size))?,
+            size,
+        })
     }
 
     /// Convenience function to return buffer's `VABufferID`.
     pub fn id(&self) -> bindings::VABufferID {
-        self.0.id
+        self.buffer.id
+    }
+
+    /// Returns the size of the buffer in bytes.
+    pub fn size(&self) -> usize {
+        self.size
     }
 }
 
@@ -559,9 +684,13 @@ impl<'p> MappedCodedBuffer<'p> {
         let mut addr = std::ptr::null_mut();
         let mut segments = Vec::new();
 
-        va_check(unsafe {
-            bindings::vaMapBuffer(buffer.0.context.display().handle(), buffer.id(), &mut addr)
-        })?;
+        unsafe {
+            va_check!(bindings::vaMapBuffer(
+                buffer.buffer.context.display().handle(),
+                buffer.id(),
+                &mut addr
+            ))?
+        };
 
         while !addr.is_null() {
             let segment: &bindings::VACodedBufferSegment =
@@ -597,9 +726,12 @@ impl<'p> MappedCodedBuffer<'p> {
 
 impl<'p> Drop for MappedCodedBuffer<'p> {
     fn drop(&mut self) {
-        let status = va_check(unsafe {
-            bindings::vaUnmapBuffer(self.buffer.0.context.display().handle(), self.buffer.id())
-        });
+        let status = unsafe {
+            va_check!(bindings::vaUnmapBuffer(
+                self.buffer.buffer.context.display().handle(),
+                self.buffer.id(),
+            ))
+        };
 
         if status.is_err() {
             error!("vaUnmapBuffer failed: {}", status.unwrap_err());
@@ -625,4 +757,37 @@ pub enum EncMiscParameter {
     QualityLevel(EncMiscParameterBufferQualityLevel),
     /// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterQuantization`.
     Quantization(EncMiscParameterQuantization),
+}
+
+/// Abstraction over the `VAEncPackedHeaderType` enum values we support.
+#[repr(u32)]
+pub enum EncPackedHeaderType {
+    /// Sequence header
+    Sequence = bindings::VAEncPackedHeaderType::VAEncPackedHeaderSequence,
+    /// Picture header
+    Picture = bindings::VAEncPackedHeaderType::VAEncPackedHeaderPicture,
+    /// Slice header
+    Slice = bindings::VAEncPackedHeaderType::VAEncPackedHeaderSlice,
+    /// Raw data
+    RawData = bindings::VAEncPackedHeaderType::VAEncPackedHeaderRawData,
+}
+
+/// Abstraction over `EncPackedHeaderParameterBuffer` types we support
+pub struct EncPackedHeaderParameter(Box<bindings::VAEncPackedHeaderParameterBuffer>);
+
+impl EncPackedHeaderParameter {
+    /// Creates a new `EncPackedHeaderParameter` from the given `VAEncPackedHeaderParameterBuffer`.
+    pub fn new(type_: EncPackedHeaderType, length_in_bits: u32, has_emulation: bool) -> Self {
+        Self(Box::new(bindings::VAEncPackedHeaderParameterBuffer {
+            type_: type_ as _,
+            bit_length: length_in_bits,
+            has_emulation_bytes: has_emulation as u8,
+            ..Default::default()
+        }))
+    }
+
+    /// Returns a mutable reference to the inner `VAEncPackedHeaderParameterBuffer`.
+    pub fn inner_mut(&mut self) -> &mut bindings::VAEncPackedHeaderParameterBuffer {
+        &mut self.0
+    }
 }

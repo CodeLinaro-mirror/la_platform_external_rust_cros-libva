@@ -14,7 +14,8 @@ third_party {
   identifier {
     type: "Git"
     value: "https://github.com/chromeos/cros-libva"
-    version: "v0.0.13"
+    version: "ad2ec9f0a3b66d38310b93c5a25d4c415c022a04"
+    closest_version: "v0.0.13"
     primary_source: true
   }
 }
